@@ -417,6 +417,17 @@ def context() -> dict[str, Any]:
     }
 
 
+def default_json_name(args: argparse.Namespace, started: dt.datetime) -> str:
+    """`YYYYMMDD_HHMMSS_<collection>.json` (UTC start time). With `--url`, the collection is taken
+    from the first URL's `/data/<backend>/<collection>/...` path when it has one."""
+    collection = args.collection
+    if args.url:
+        parts = urllib.parse.urlsplit(args.url[0]).path.strip("/").split("/")
+        collection = parts[2] if len(parts) > 2 and parts[0] == "data" else "url"
+    safe = re.sub(r"[^\w.-]", "_", collection)
+    return f"{started:%Y%m%d_%H%M%S}_{safe}.json"
+
+
 def site_urls(args: argparse.Namespace) -> list[tuple[str, str]]:
     """(label, URL) pairs: the given URLs, else each item's file at each chosen site."""
     if args.url:
@@ -473,7 +484,14 @@ def main() -> None:
     parser.add_argument("--max-bytes", type=int, default=MAX_BYTES)
     parser.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
     parser.add_argument("--first-byte-seconds", type=float, default=FIRST_BYTE_SECONDS)
-    parser.add_argument("--json", metavar="FILE", help="write the context and every result")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
+        "--json",
+        metavar="FILE",
+        help="write the context and every result to FILE "
+        "(default: YYYYMMDD_HHMMSS_<collection>.json in the working directory, UTC)",
+    )
+    output.add_argument("--no-json", action="store_true", help="write no JSON file")
     parser.add_argument(
         "--env-file",
         metavar="FILE",
@@ -485,7 +503,12 @@ def main() -> None:
     load_dotenv(args.env_file)
     token, pacer = Token(), Pacer()
     targets = site_urls(args)
-    report: dict[str, Any] = {"context": {**context(), "start_utc": utc()}, "results": []}
+    started = dt.datetime.now(dt.timezone.utc)
+    json_path = None if args.no_json else args.json or default_json_name(args, started)
+    report: dict[str, Any] = {
+        "context": {**context(), "start_utc": started.strftime("%Y-%m-%dT%H:%M:%SZ")},
+        "results": [],
+    }
     report["context"]["settings"] = {
         "max_bytes": args.max_bytes,
         "max_seconds": args.max_seconds,
@@ -515,10 +538,10 @@ def main() -> None:
                 log(f"  {result['status']}: {result.get('error')}")
     report["context"]["end_utc"] = utc()
     print(table(results))
-    if args.json:
-        with open(args.json, "w", encoding="utf-8") as file:
+    if json_path:
+        with open(json_path, "w", encoding="utf-8") as file:
             json.dump(report, file, indent=1)
-        log(f"Wrote {args.json}.")
+        log(f"Wrote {json_path}.")
 
 
 if __name__ == "__main__":

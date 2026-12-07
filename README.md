@@ -46,7 +46,7 @@ python3 speed_test.py --backend wekeo_main --collection EO.CLMS.DAT.GLO.DMP300_V
 python3 speed_test.py --url 'https://hda-download.lumi.data.destination-earth.eu/data/...'
 ```
 
-The script also reads a `.env` file (`CLIENT_ID=...`, `SECRET_KEY=...` or `HDA_TOKEN=...`) from the working directory or next to the script, or the file given with `--env-file`. Variables already set in the shell take precedence. Progress goes to stderr and a table to stdout. `--json` adds the machine context and every field. JSON files next to the script are gitignored.
+The script also reads a `.env` file (`CLIENT_ID=...`, `SECRET_KEY=...` or `HDA_TOKEN=...`) from the working directory or next to the script, or the file given with `--env-file`. Variables already set in the shell take precedence. Progress goes to stderr and a table to stdout. Every run also writes the machine context and every field to `YYYYMMDD_HHMMSS_<collection>.json` (UTC start time) in the working directory; `--json FILE` picks another name and `--no-json` writes none. JSON files are gitignored.
 
 ## Read the results
 
@@ -54,6 +54,65 @@ The JSON field names match the admin dashboard's CSV export: `status`, `bytes`, 
 - A VM that is much faster than the app's run site points at the run site.
 - Similar rates point at HDA or its upstream provider.
 - `tcp_limit = window` would mean the receiving side's buffers are the bottleneck. In every test so far it has been `sender`.
+
+## Code walkthrough
+
+`speed_test.py` reads from top to bottom in the order it runs. The steps below follow `main()`.
+
+### 1. Constants
+
+The top of the file holds every setting. Most of them copy the app's speed test, so change them only together with the app:
+
+- `SITES` and `DOWNLOAD_HOST` set the five Data Lake sites and their download URL pattern.
+- `DEFAULT_COLLECTION`, `DEFAULT_BACKEND`, `DEFAULT_ITEM` and `DEFAULT_KEY` set the file downloaded when no `--item` or `--url` is given.
+- `MAX_BYTES`, `MAX_SECONDS`, `FIRST_BYTE_SECONDS`, `WARM_UP_SECONDS`, `MIN_STEADY_SECONDS` and `MEASURED_FILE_BYTES` set the measurement limits from the table above.
+- `REQUEST_GAP_SECONDS` keeps the script within HDA's limit of 4 requests per second.
+- `WINDOW_FILLED` is the 70 % threshold for `tcp_limit`.
+- `TRACE_HEADERS` lists the response headers worth keeping for a support team. Cookies are never kept.
+- `_U32_FIELDS` and the `_*_OFFSET` values describe the Linux `struct tcp_info` layout that `TCP_INFO` returns.
+
+### 2. Arguments and credentials
+
+`main()` parses the arguments, then `load_dotenv()` reads `.env` without overriding variables already set in the shell. `Token` then picks the credentials:
+
+- With `HDA_TOKEN`, it uses that token as is and never renews it.
+- With `CLIENT_ID` and `SECRET_KEY`, it fetches a token from the DEDL Keycloak (`TOKEN_URL`, client-credentials grant) on first use. It fetches a new one when HDA answers 401.
+
+### 3. URLs
+
+`site_urls()` turns the arguments into a list of `(label, url)` pairs. For each item and each site it builds `https://hda-download.<site>.data.destination-earth.eu/data/<backend>/<collection>/<item>/<key>`. With `--url`, it uses the given URLs instead, labelled by host. `default_json_name()` chooses the output file name. `context()` records the machine once: host, kernel, Python, CPUs, memory and the TCP `sysctl` settings.
+
+### 4. Rounds
+
+For each round, `main()` rotates the site order by one, so no site is always measured first. This spreads out effects such as a cold cache or a busy network over the run. `--pause` waits between downloads. Each download goes through `measure()`, and its result row is added to the report.
+
+### 5. Opening the download: `open_download()`
+
+This function sends the request with `http.client` rather than `urllib`, because the speed test needs the raw socket for TCP statistics, the peer address and the TLS version. It follows up to `MAX_REDIRECTS` redirects by hand:
+
+- It sends the token only to the original host. Redirect targets, usually presigned storage URLs, never receive it.
+- It records only the redirect's **host**, because a presigned URL's query string is a credential.
+- Every request, redirects included, first waits on `Pacer`, which keeps requests at least 0.25 s apart.
+
+Once a final response arrives, it records the resolved addresses, the connected peer, the TLS version, status, content type and length, and the `TRACE_HEADERS`.
+
+### 6. Measuring: `measure()`
+
+1. **Time to first byte.** `ttfb_ms` runs from sending the request to receiving the final response headers, so it includes redirects. If no answer arrives within `--first-byte-seconds`, the result is `timeout`.
+2. **401 retry.** On a 401, it renews the token once and tries again, but only when the token came from a client ID and secret. There are no other retries.
+3. **Reading.** It reads 1 MiB chunks until the file ends, `--max-bytes` have been read, or `--max-seconds` have passed since the first byte. It then closes the connection without reading the rest.
+4. **Rates.** `mb_per_s` is all bytes read divided by the time since the first byte. `steady_mb_per_s` counts only after a 1 s warm-up and needs at least 1 s of reading after it. A file that ends by itself below 8 MiB is marked `small` and gets no steady rate, because its time is mostly waiting.
+5. **Failures.** A failure is returned as a result row with `status` and `error`. It doesn't stop the run, and every error message goes through `mask()` first.
+
+### 7. TCP statistics: `TcpWatch`
+
+While `measure()` reads, `TcpWatch.sample()` calls `getsockopt(TCP_INFO)` at most every 0.5 s, plus once at the end. `parse_tcp_info()` decodes the bytes. Newer fields (`min_rtt`, `rcv_ooopack`, `snd_wnd`, `rcv_wnd`) are read only when the kernel returned enough bytes. Where `TCP_INFO` doesn't exist, the TCP fields are left out and the run continues without them.
+
+`summary()` gives the dashboard's fields: `tcp_rtt_ms` (minimum round trip), `tcp_window_bytes` (the largest receive window advertised), window scaling, segment size and out-of-order packets. It also adds retransmits, path MTU and the sender's window. Back in `measure()`, the bytes in flight are the steady rate × round trip. When they reach 70 % of the window, `tcp_limit` is `window`, meaning the receiving side limited the rate. Otherwise it is `sender`, meaning the server or the network path set the pace.
+
+### 8. Output and secrets
+
+`table()` prints a fixed-width summary to stdout, while `log()` writes progress to stderr. The full report (`context`, `settings` and every result) goes to the JSON file. The token is never printed or written. `mask()` replaces bearer tokens and JWTs, and strips URL query strings, in any error text before it is stored.
 
 ## Without Python: curl
 
