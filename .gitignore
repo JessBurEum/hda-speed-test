@@ -1,0 +1,7 @@
+*.json
+
+.venv/
+.env
+
+CLAUDE.md
+
