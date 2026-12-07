@@ -1,7 +1,32 @@
+# Speed test results (--json)
 *.json
 
-.venv/
+# Secrets
 .env
+.env.*
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Bytecode and caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Packaging and build output
+build/
+dist/
+*.egg-info/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
 
 CLAUDE.md
-

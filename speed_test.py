@@ -95,6 +95,35 @@ def utc() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def load_dotenv(path: str | None = None) -> None:
+    """Sets variables from a `.env` file (`KEY=value` lines, optional `export `, quotes and
+    comments), as python-dotenv would but with the standard library only. Looks in the working
+    directory, then next to this script, unless `path` is given. Variables already set win. Values
+    are never printed."""
+    if path is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates = [os.path.join(os.getcwd(), ".env"), os.path.join(here, ".env")]
+        path = next((p for p in candidates if os.path.isfile(p)), None)
+        if path is None:
+            return
+    with open(path, encoding="utf-8") as file:
+        for line in file:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            line = line.removeprefix("export ").lstrip()
+            key, sep, value = line.partition("=")
+            key, value = key.strip(), value.strip()
+            if not sep or not key:
+                continue
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            else:
+                value = value.split(" #", 1)[0].rstrip()
+            os.environ.setdefault(key, value)
+    log(f"Loaded variables from {path}.")
+
+
 def mask(text: str) -> str:
     """Free text with anything token-like masked, and URLs without their query (a presigned URL's
     signature)."""
@@ -445,8 +474,15 @@ def main() -> None:
     parser.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
     parser.add_argument("--first-byte-seconds", type=float, default=FIRST_BYTE_SECONDS)
     parser.add_argument("--json", metavar="FILE", help="write the context and every result")
+    parser.add_argument(
+        "--env-file",
+        metavar="FILE",
+        help="read CLIENT_ID, SECRET_KEY or HDA_TOKEN from FILE (default: a .env in the working "
+        "directory or next to this script, if any); variables already set win",
+    )
     args = parser.parse_args()
 
+    load_dotenv(args.env_file)
     token, pacer = Token(), Pacer()
     targets = site_urls(args)
     report: dict[str, Any] = {"context": {**context(), "start_utc": utc()}, "results": []}

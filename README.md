@@ -46,7 +46,7 @@ python3 speed_test.py --backend wekeo_main --collection EO.CLMS.DAT.GLO.DMP300_V
 python3 speed_test.py --url 'https://hda-download.lumi.data.destination-earth.eu/data/...'
 ```
 
-From this repository, `set -a; . ./.env; set +a` sets `CLIENT_ID` and `SECRET_KEY`. Progress goes to stderr and a table to stdout. `--json` adds the machine context and every field. JSON files next to the script are gitignored.
+The script also reads a `.env` file (`CLIENT_ID=...`, `SECRET_KEY=...` or `HDA_TOKEN=...`) from the working directory or next to the script, or the file given with `--env-file`. Variables already set in the shell take precedence. Progress goes to stderr and a table to stdout. `--json` adds the machine context and every field. JSON files next to the script are gitignored.
 
 ## Read the results
 
