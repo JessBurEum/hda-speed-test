@@ -7,7 +7,7 @@
     "marenostrum"
   ],
   "rounds": 1,
-  "pause": 0,
+  "pause": 30,
   "max_bytes": 268435456,
   "max_seconds": 60,
   "first_byte_seconds": 60,
