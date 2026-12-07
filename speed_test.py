@@ -1,16 +1,15 @@
-"""The app's HDA speed test as one standalone script, for any Linux VM with Python 3.10 or later and
-nothing to install (standard library only). For one item's file it asks each Data Lake site's
-download host (`hda-download.<site>.data.destination-earth.eu`) in turn and measures it the way the
-app's speed test does (backend/src/dp_processor/speed_test.py, `measure`): time to the response
-headers, up to 256 MiB or 20 s read after the first byte and then dropped, the steady rate after a
-1 s warm-up, and the TCP connection as the kernel sees it (`TCP_INFO`, as
-backend/src/dp_processor/tcp_stats.py does). Keep the three in step by hand.
+"""HDA download speed test for the DestinE Data Lake, as one standalone script for any Linux machine
+with Python 3.10 or later and nothing to install (standard library only). For each item it asks
+each Data Lake site's download host (`hda-download.<site>.data.destination-earth.eu`) in turn and
+measures: the time to the response headers, up to 256 MiB or 20 s read after the first byte (then
+the connection is dropped), the steady rate after a 1 s warm-up, and the TCP connection as the
+kernel sees it (`TCP_INFO`).
 
 Run on the VM (the token is never printed or written):
   export CLIENT_ID=... SECRET_KEY=...       # an HDA API client, or
   export HDA_TOKEN=...                      # any DEDL access token (not renewed)
-  python3 speed_test.py                     # the default item from every site
-  python3 speed_test.py --site central --site eumetsat --rounds 3 --pause 10 --json result.json
+  python3 speed_test.py                     # the items in config.json, else the default item
+  python3 speed_test.py --site central --site eumetsat --rounds 3 --pause 10 --output-dir results
   python3 speed_test.py --url https://hda-download.central.data.destination-earth.eu/data/...
 See README.md next to this script.
 """
@@ -24,6 +23,7 @@ import http.client
 import json
 import os
 import platform
+import random
 import re
 import socket
 import ssl
@@ -39,13 +39,15 @@ TOKEN_URL = (
 )
 SITES = ["central", "lumi", "leonardo", "eumetsat", "marenostrum"]
 DOWNLOAD_HOST = "https://hda-download.{site}.data.destination-earth.eu"
-# The first item of the workflow "Export to S3" (Metop ASCAT, HDA backend eumetsat).
+# The item tested when neither config.json nor --item names one (Metop ASCAT, backend eumetsat).
 DEFAULT_COLLECTION = "EO.EUM.CM.METOP.ASCSZFR02"
 DEFAULT_BACKEND = "eumetsat"
 DEFAULT_ITEM = "ASCA_SZF_1B_M02_20140331235400Z_20140401013900Z_R_O_20140528192238Z_0200"
 DEFAULT_KEY = "downloadLink"
+CONFIG_NAME = "config.json"
+ITEM_KEYS = {"backend", "collection", "item"}
 
-# As the app's speed test (backend/src/dp_api/speed_test.py, dp_processor/speed_test.py).
+# Measurement limits: keep them fixed while comparing runs.
 MAX_BYTES = 256 * 1024 * 1024
 MAX_SECONDS = 20.0
 FIRST_BYTE_SECONDS = 60.0
@@ -56,10 +58,22 @@ MIN_STEADY_SECONDS = 1.0
 # HDA allows 4 requests per second per user.
 REQUEST_GAP_SECONDS = 0.25
 MAX_REDIRECTS = 5
-# As `tcp_limit` (backend/src/dp_api/routers/admin_performance.py).
+# `tcp_limit` is "window" when the bytes in flight fill this share of the receive window.
 WINDOW_FILLED = 0.7
 
-# Headers worth quoting to a support team (as tools/hda-site-check); cookies never.
+# The run settings when neither config.json nor a flag sets them.
+DEFAULTS: dict[str, Any] = {
+    "sites": SITES,
+    "rounds": 1,
+    "pause": 0.0,
+    "max_bytes": MAX_BYTES,
+    "max_seconds": MAX_SECONDS,
+    "first_byte_seconds": FIRST_BYTE_SECONDS,
+    "output_dir": ".",
+    "seed": None,
+}
+
+# Headers worth quoting to a support team; cookies never.
 TRACE_HEADERS = {
     "date", "server", "via", "x-request-id", "x-correlation-id", "x-trace-id", "x-amz-request-id",
     "x-cache", "x-served-by", "content-length", "content-type", "content-disposition",
@@ -67,7 +81,7 @@ TRACE_HEADERS = {
     "cache-control", "etag", "last-modified", "x-envoy-upstream-service-time",
 }  # fmt: skip
 
-# `struct tcp_info` (include/uapi/linux/tcp.h), as backend/src/dp_processor/tcp_stats.py reads it.
+# `struct tcp_info` (Linux include/uapi/linux/tcp.h): the fields read here and their offsets.
 _U32_FIELDS = (
     "rto", "ato", "snd_mss", "rcv_mss", "unacked", "sacked", "lost", "retrans", "fackets",
     "last_data_sent", "last_ack_sent", "last_data_recv", "last_ack_recv", "pmtu", "rcv_ssthresh",
@@ -101,9 +115,7 @@ def load_dotenv(path: str | None = None) -> None:
     directory, then next to this script, unless `path` is given. Variables already set win. Values
     are never printed."""
     if path is None:
-        here = os.path.dirname(os.path.abspath(__file__))
-        candidates = [os.path.join(os.getcwd(), ".env"), os.path.join(here, ".env")]
-        path = next((p for p in candidates if os.path.isfile(p)), None)
+        path = find_file(".env")
         if path is None:
             return
     with open(path, encoding="utf-8") as file:
@@ -178,7 +190,7 @@ class TcpWatch:
         self.peak_rcv_space = max(self.peak_rcv_space, info["rcv_space"])
 
     def summary(self) -> dict[str, Any]:
-        """The app's TCP fields (named as the dashboard's CSV), and a few more."""
+        """The main TCP fields, and a few more for a closer look."""
         info = self.last
         if info is None:
             return {}
@@ -189,7 +201,7 @@ class TcpWatch:
             "tcp_window_scaling": bool(info["wscale_ok"]),
             "tcp_mss": info["rcv_mss"] or None,
             "tcp_out_of_order": info.get("rcv_ooopack"),
-            # Not in the app's samples.
+            # More detail.
             "tcp_smoothed_rtt_ms": round(info["rtt"] / 1000, 1),
             "tcp_retransmits": info["total_retrans"],
             "tcp_pmtu": info["pmtu"],
@@ -295,7 +307,7 @@ def open_download(
 
 
 def measure(url: str, token: Token, pacer: Pacer, args: argparse.Namespace) -> dict[str, Any]:
-    """One download, measured as the app's `measure` does; a failure is a result too."""
+    """One download, measured; a failure is a result too."""
     result: dict[str, Any] = {"measured_at_utc": utc(), "status": "failed", "bytes": 0}
     renewed = False
     while True:
@@ -417,30 +429,166 @@ def context() -> dict[str, Any]:
     }
 
 
-def default_json_name(args: argparse.Namespace, started: dt.datetime) -> str:
-    """`YYYYMMDD_HHMMSS_<collection>.json` (UTC start time). With `--url`, the collection is taken
-    from the first URL's `/data/<backend>/<collection>/...` path when it has one."""
-    collection = args.collection
-    if args.url:
-        parts = urllib.parse.urlsplit(args.url[0]).path.strip("/").split("/")
-        collection = parts[2] if len(parts) > 2 and parts[0] == "data" else "url"
-    safe = re.sub(r"[^\w.-]", "_", collection)
-    return f"{started:%Y%m%d_%H%M%S}_{safe}.json"
+def find_file(name: str) -> str | None:
+    """`name` in the working directory, else next to this script, else None."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for folder in (os.getcwd(), here):
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            return path
+    return None
 
 
-def site_urls(args: argparse.Namespace) -> list[tuple[str, str]]:
-    """(label, URL) pairs: the given URLs, else each item's file at each chosen site."""
-    if args.url:
-        return [(urllib.parse.urlsplit(url).hostname or url, url) for url in args.url]
-    pairs = []
-    for item in args.item or [DEFAULT_ITEM]:
-        path = "/".join(
-            urllib.parse.quote(part, safe="")
-            for part in ("data", args.backend, args.collection, item, args.key)
-        )
-        for site in args.site or SITES:
-            pairs.append((site, f"{DOWNLOAD_HOST.format(site=site)}/{path}"))
-    return pairs
+def number(value: Any, integer: bool = False) -> bool:
+    kinds = int if integer else (int, float)
+    return isinstance(value, kinds) and not isinstance(value, bool)
+
+
+def check_item(item: Any, where: str) -> dict[str, Any]:
+    """One entry to test: `{"url": ...}`, or `backend`, `collection`, `item` and an optional `key`
+    (default downloadLink). `item` is one id or a list of distinct ids, returned as a list. Stops
+    the script with a message when the entry is malformed."""
+    if not isinstance(item, dict):
+        sys.exit(f"{where}: an item must be an object, not {item!r}.")
+    ids = item.get("item")
+    if isinstance(ids, str):
+        ids = [ids]
+    if "item" in item:
+        if not isinstance(ids, list) or not ids:
+            sys.exit(f"{where}: \"item\" must be an item id or a non-empty list of them.")
+        if any(not isinstance(i, str) or not i for i in ids):
+            sys.exit(f"{where}: every id in \"item\" must be a non-empty string.")
+        repeated = sorted({i for i in ids if ids.count(i) > 1})
+        if repeated:
+            sys.exit(f"{where}: \"item\" lists {', '.join(repeated)} more than once.")
+    others = {k: v for k, v in item.items() if k != "item"}
+    if any(not isinstance(v, str) or not v for v in others.values()):
+        sys.exit(f"{where}: every value must be a non-empty string.")
+    keys = set(item)
+    if "url" in keys:
+        if keys != {"url"}:
+            sys.exit(f"{where}: an item with \"url\" takes no other key.")
+        return dict(item)
+    missing = ITEM_KEYS - keys
+    unknown = keys - ITEM_KEYS - {"key"}
+    if missing or unknown:
+        problems = [f"missing {', '.join(sorted(missing))}"] if missing else []
+        problems += [f"unknown {', '.join(sorted(unknown))}"] if unknown else []
+        sys.exit(f"{where}: {'; '.join(problems)}.")
+    return {"key": DEFAULT_KEY, **item, "item": list(ids)}
+
+
+def check_counts(items: list[dict[str, Any]], sites: list[str], rounds: int) -> None:
+    """Each entry has one item id (used for every download) or at least one per download, so that
+    no id is used twice. Stops the script with a message otherwise."""
+    needed = len(sites) * rounds
+    for item in items:
+        count = len(item.get("item", []))
+        if count > 1 and count < needed:
+            sys.exit(
+                f"{item['collection']}: {count} items; give 1, or at least {needed} "
+                f"({len(sites)} site{'s' if len(sites) > 1 else ''} × {rounds} "
+                f"round{'s' if rounds > 1 else ''}), so that no item is used twice."
+            )
+
+
+def assign_items(
+    item: dict[str, Any], sites: list[str], rounds: int, rng: random.Random
+) -> dict[tuple[int, str], str]:
+    """(round, site) → item id: the one id everywhere, else a different id drawn for each."""
+    ids = item["item"]
+    slots = [(round_, site) for round_ in range(1, rounds + 1) for site in sites]
+    drawn = ids * len(slots) if len(ids) == 1 else rng.sample(ids, len(slots))
+    return dict(zip(slots, drawn, strict=False))
+
+
+def check_settings(settings: dict[str, Any], where: str) -> None:
+    """Stops the script with a message when a setting is unknown or out of range."""
+    unknown = set(settings) - set(DEFAULTS) - {"items"}
+    if unknown:
+        sys.exit(f"{where}: unknown setting {', '.join(sorted(unknown))}.")
+    rules: dict[str, tuple[Any, str]] = {
+        "rounds": (lambda v: number(v, True) and v >= 1, "a whole number of at least 1"),
+        "pause": (lambda v: number(v) and v >= 0, "a number of seconds, 0 or more"),
+        "max_bytes": (lambda v: number(v, True) and v > 0, "a whole number above 0"),
+        "max_seconds": (lambda v: number(v) and v > 0, "a number of seconds above 0"),
+        "first_byte_seconds": (lambda v: number(v) and v > 0, "a number of seconds above 0"),
+        "output_dir": (lambda v: isinstance(v, str) and v != "", "a folder path"),
+        "seed": (lambda v: v is None or number(v, True), "a whole number, or null"),
+        "sites": (
+            lambda v: isinstance(v, list) and v != [] and all(site in SITES for site in v),
+            f"a non-empty list of {', '.join(SITES)}",
+        ),
+        "items": (lambda v: isinstance(v, list) and v != [], "a non-empty list"),
+    }
+    for name, value in settings.items():
+        valid, expected = rules[name]
+        if not valid(value):
+            sys.exit(f"{where}: \"{name}\" must be {expected}, not {value!r}.")
+
+
+def load_config(path: str | None = None) -> tuple[dict[str, Any], str | None]:
+    """The settings from a JSON config file (`--config`, else `config.json` in the working
+    directory or next to this script) and its path; empty settings and None when there is none."""
+    if path is None:
+        path = find_file(CONFIG_NAME)
+        if path is None:
+            return {}, None
+    try:
+        with open(path, encoding="utf-8") as file:
+            config = json.load(file)
+    except OSError as error:
+        sys.exit(f"Cannot read the config {path}: {error}")
+    except json.JSONDecodeError as error:
+        sys.exit(f"{path} is not valid JSON: {error}")
+    if not isinstance(config, dict):
+        sys.exit(f"{path}: the config must be a JSON object.")
+    check_settings(config, path)
+    if "items" in config:
+        config["items"] = [
+            check_item(item, f"{path}, item {n}") for n, item in enumerate(config["items"], 1)
+        ]
+    log(f"Loaded the config {path}.")
+    return config, path
+
+
+def item_collection(item: dict[str, Any]) -> str:
+    """The item's collection; for a URL, from its `/data/<backend>/<collection>/...` path."""
+    if "url" not in item:
+        return item["collection"]
+    parts = urllib.parse.urlsplit(item["url"]).path.strip("/").split("/")
+    return parts[2] if len(parts) > 2 and parts[0] == "data" else "url"
+
+
+def item_label(item: dict[str, Any]) -> str:
+    if "url" in item:
+        return mask(item["url"])
+    ids = item["item"]
+    more = f" (+{len(ids) - 1} more)" if len(ids) > 1 else ""
+    return f"{item['backend']}/{item['collection']}/{ids[0]}{more}/{item['key']}"
+
+
+def default_json_name(item: dict[str, Any], started: dt.datetime, folder: str = ".") -> str:
+    """`<folder>/YYYYMMDD_HHMMSS_<collection>.json` (the item's UTC start time), with `_2`, `_3`
+    and so on added when that file already exists."""
+    safe = re.sub(r"[^\w.-]", "_", item_collection(item))
+    stem = os.path.join(folder, f"{started:%Y%m%d_%H%M%S}_{safe}")
+    path, n = f"{stem}.json", 1
+    while os.path.exists(path):
+        n += 1
+        path = f"{stem}_{n}.json"
+    return path
+
+
+def download_url(item: dict[str, Any], site: str, item_id: str | None) -> str:
+    """The entry's URL as given, else `item_id`'s file at `site`."""
+    if "url" in item:
+        return item["url"]
+    path = "/".join(
+        urllib.parse.quote(part, safe="")
+        for part in ("data", item["backend"], item["collection"], item_id or "", item["key"])
+    )
+    return f"{DOWNLOAD_HOST.format(site=site)}/{path}"
 
 
 def cell(value: Any, width: int) -> str:
@@ -452,7 +600,7 @@ def table(results: list[dict[str, Any]]) -> str:
     columns = [
         ("round", 5), ("site", 12), ("status", 7), ("ttfb_s", 7), ("MB", 7), ("MB/s", 6),
         ("steady", 7), ("redirect_host", 24), ("rtt_ms", 7), ("window_MB", 9), ("retx", 5),
-        ("limit", 6),
+        ("limit", 6), ("item", 24),
     ]  # fmt: skip
     lines = [" ".join(cell(name, width) for name, width in columns)]
     for r in results:
@@ -463,7 +611,7 @@ def table(results: list[dict[str, Any]]) -> str:
             round(r["bytes"] / 1e6, 1), r.get("mb_per_s"), r.get("steady_mb_per_s"),
             r.get("redirect_host"), r.get("tcp_rtt_ms"),
             round(window / 1e6, 1) if window else None, r.get("tcp_retransmits"),
-            r.get("tcp_limit"),
+            r.get("tcp_limit"), (r.get("item") or "")[-24:] or None,
         ]  # fmt: skip
         lines.append(" ".join(cell(v, w) for v, (_n, w) in zip(values, columns, strict=True)))
         if r.get("error"):
@@ -471,62 +619,55 @@ def table(results: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--item", action="append", help=f"item id (default {DEFAULT_ITEM})")
-    parser.add_argument("--collection", default=DEFAULT_COLLECTION)
-    parser.add_argument("--backend", default=DEFAULT_BACKEND)
-    parser.add_argument("--key", default=DEFAULT_KEY, help="asset key (default downloadLink)")
-    parser.add_argument("--site", action="append", choices=SITES, help="default: all five")
-    parser.add_argument("--url", action="append", help="a full download URL, instead of the sites")
-    parser.add_argument("--rounds", type=int, default=1, help="site order rotated each round")
-    parser.add_argument("--pause", type=float, default=0, help="seconds between two downloads")
-    parser.add_argument("--max-bytes", type=int, default=MAX_BYTES)
-    parser.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
-    parser.add_argument("--first-byte-seconds", type=float, default=FIRST_BYTE_SECONDS)
-    output = parser.add_mutually_exclusive_group()
-    output.add_argument(
-        "--json",
-        metavar="FILE",
-        help="write the context and every result to FILE "
-        "(default: YYYYMMDD_HHMMSS_<collection>.json in the working directory, UTC)",
-    )
-    output.add_argument("--no-json", action="store_true", help="write no JSON file")
-    parser.add_argument(
-        "--env-file",
-        metavar="FILE",
-        help="read CLIENT_ID, SECRET_KEY or HDA_TOKEN from FILE (default: a .env in the working "
-        "directory or next to this script, if any); variables already set win",
-    )
-    args = parser.parse_args()
-
-    load_dotenv(args.env_file)
-    token, pacer = Token(), Pacer()
-    targets = site_urls(args)
+def run_item(
+    item: dict[str, Any],
+    settings: argparse.Namespace,
+    token: Token,
+    pacer: Pacer,
+    rng: random.Random,
+    json_path: str | None,
+    config_path: str | None,
+) -> None:
+    """Every round at every site for one entry, each download with its assigned item id, then
+    its table and its JSON file."""
+    if "url" in item:
+        sites = [urllib.parse.urlsplit(item["url"]).hostname or item["url"]]
+        assigned: dict[tuple[int, str], str] = {}
+    else:
+        sites = list(settings.sites)
+        assigned = assign_items(item, sites, settings.rounds, rng)
     started = dt.datetime.now(dt.timezone.utc)
-    json_path = None if args.no_json else args.json or default_json_name(args, started)
+    if json_path is None and not settings.no_json:
+        json_path = default_json_name(item, started, settings.output_dir)
     report: dict[str, Any] = {
         "context": {**context(), "start_utc": started.strftime("%Y-%m-%dT%H:%M:%SZ")},
         "results": [],
     }
     report["context"]["settings"] = {
-        "max_bytes": args.max_bytes,
-        "max_seconds": args.max_seconds,
-        "first_byte_seconds": args.first_byte_seconds,
-        "pause_seconds": args.pause,
+        "item": item,
+        "config": config_path,
+        "seed": settings.seed,
+        "sites": settings.sites,
+        "rounds": settings.rounds,
+        "max_bytes": settings.max_bytes,
+        "max_seconds": settings.max_seconds,
+        "first_byte_seconds": settings.first_byte_seconds,
+        "pause_seconds": settings.pause,
     }
     results: list[dict[str, Any]] = report["results"]
     first = True
-    for round_ in range(1, args.rounds + 1):
-        shift = (round_ - 1) % len(targets)
-        for label, url in targets[shift:] + targets[:shift]:
-            if not first and args.pause:
-                log(f"Pausing {args.pause:g} s.")
-                time.sleep(args.pause)
+    for round_ in range(1, settings.rounds + 1):
+        shift = (round_ - 1) % len(sites)
+        for site in sites[shift:] + sites[:shift]:
+            if not first and settings.pause:
+                log(f"Pausing {settings.pause:g} s.")
+                time.sleep(settings.pause)
             first = False
-            log(f"Round {round_}: {label} ...")
-            measured = measure(url, token, pacer, args)
-            result = {"round": round_, "site": label, "url": url, **measured}
+            item_id = assigned.get((round_, site))
+            url = download_url(item, site, item_id)
+            log(f"Round {round_}: {site}" + (f", item {item_id}" if item_id else "") + " ...")
+            measured = measure(url, token, pacer, settings)
+            result = {"round": round_, "site": site, "item": item_id, "url": url, **measured}
             results.append(result)
             if result["status"] == "ok":
                 log(
@@ -537,11 +678,134 @@ def main() -> None:
             else:
                 log(f"  {result['status']}: {result.get('error')}")
     report["context"]["end_utc"] = utc()
-    print(table(results))
+    print(table(results), flush=True)
     if json_path:
+        folder = os.path.dirname(json_path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
         with open(json_path, "w", encoding="utf-8") as file:
             json.dump(report, file, indent=1)
         log(f"Wrote {json_path}.")
+
+
+def resolve(
+    args: argparse.Namespace,
+) -> tuple[argparse.Namespace, list[dict[str, Any]], str | None]:
+    """The settings (built-in defaults < config file < flags), the items to test in order, and the
+    config file's path."""
+    config, config_path = load_config(args.config)
+    flags = {
+        "sites": args.site,
+        "rounds": args.rounds,
+        "pause": args.pause,
+        "max_bytes": args.max_bytes,
+        "max_seconds": args.max_seconds,
+        "first_byte_seconds": args.first_byte_seconds,
+        "output_dir": args.output_dir,
+        "seed": args.seed,
+    }
+    flags = {name: value for name, value in flags.items() if value is not None}
+    check_settings(flags, "command line")
+    merged = {**DEFAULTS, **{k: v for k, v in config.items() if k != "items"}, **flags}
+    if args.url or args.item:
+        items = [{"url": url} for url in args.url or []]
+        if args.item:
+            entry = {
+                "backend": args.backend,
+                "collection": args.collection,
+                "item": args.item,
+                "key": args.key,
+            }
+            items.append(check_item(entry, "command line"))
+    else:
+        items = config.get("items") or [
+            {
+                "backend": DEFAULT_BACKEND,
+                "collection": DEFAULT_COLLECTION,
+                "item": [DEFAULT_ITEM],
+                "key": DEFAULT_KEY,
+            }
+        ]
+    check_counts(items, merged["sites"], merged["rounds"])
+    if merged["seed"] is None:
+        merged["seed"] = random.SystemRandom().randrange(2**32)
+    settings = argparse.Namespace(**merged, no_json=args.no_json)
+    return settings, items, config_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        epilog="Settings come from the built-in defaults, then config.json, then these flags.",
+    )
+    parser.add_argument(
+        "--config",
+        metavar="FILE",
+        help=f"the JSON config (default: {CONFIG_NAME} in the working directory or next to this "
+        "script, if any)",
+    )
+    parser.add_argument(
+        "--item",
+        action="append",
+        help="item id; replaces the config's items. Repeat it for one entry with several ids, "
+        "a different one per download",
+    )
+    parser.add_argument(
+        "--collection", default=DEFAULT_COLLECTION, help="for --item (default %(default)s)"
+    )
+    parser.add_argument(
+        "--backend", default=DEFAULT_BACKEND, help="for --item (default %(default)s)"
+    )
+    parser.add_argument("--key", default=DEFAULT_KEY, help="for --item (default %(default)s)")
+    parser.add_argument(
+        "--url",
+        action="append",
+        help="a full download URL; replaces the config's items (repeatable)",
+    )
+    parser.add_argument("--site", action="append", choices=SITES, help="default: all five")
+    parser.add_argument("--rounds", type=int, help="site order rotated each round (default 1)")
+    parser.add_argument("--pause", type=float, help="seconds between two downloads (default 0)")
+    parser.add_argument("--max-bytes", type=int, help=f"default {MAX_BYTES}")
+    parser.add_argument("--max-seconds", type=float, help=f"default {MAX_SECONDS:g}")
+    parser.add_argument("--first-byte-seconds", type=float, help=f"default {FIRST_BYTE_SECONDS:g}")
+    parser.add_argument(
+        "--seed", type=int, help="seed for drawing items (default: random, recorded in the JSON)"
+    )
+    parser.add_argument(
+        "--output-dir",
+        metavar="DIR",
+        help="where the JSON files go (default: the working directory)",
+    )
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
+        "--json",
+        metavar="FILE",
+        help="write the results to FILE; only with a single item (default: "
+        "YYYYMMDD_HHMMSS_<collection>.json per item, UTC start time)",
+    )
+    output.add_argument("--no-json", action="store_true", help="write no JSON file")
+    parser.add_argument(
+        "--env-file",
+        metavar="FILE",
+        help="read CLIENT_ID, SECRET_KEY or HDA_TOKEN from FILE (default: a .env in the working "
+        "directory or next to this script, if any); variables already set win",
+    )
+    args = parser.parse_args()
+    settings, items, config_path = resolve(args)
+
+    if args.json and len(items) > 1:
+        sys.exit(
+            f"--json names one file, but there are {len(items)} items: "
+            "use --output-dir, or --item/--url for a single item."
+        )
+    load_dotenv(args.env_file)
+    token, pacer, rng = Token(), Pacer(), random.Random(settings.seed)
+    for n, item in enumerate(items, 1):
+        if n > 1 and settings.pause:
+            log(f"Pausing {settings.pause:g} s.")
+            time.sleep(settings.pause)
+        log(f"Item {n} of {len(items)}: {item_label(item)}")
+        run_item(item, settings, token, pacer, rng, args.json, config_path)
 
 
 if __name__ == "__main__":

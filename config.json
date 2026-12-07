@@ -1,0 +1,28 @@
+{
+  "sites": [
+    "central",
+    "lumi",
+    "leonardo",
+    "eumetsat",
+    "marenostrum"
+  ],
+  "rounds": 1,
+  "pause": 0,
+  "max_bytes": 268435456,
+  "max_seconds": 60,
+  "first_byte_seconds": 60,
+  "output_dir": ".",
+  "items": [
+    {
+      "backend": "eumetsat",
+      "collection": "EO.EUM.CM.METOP.ASCSZFR02",
+      "item": [
+        "ASCA_SZF_1B_M02_20140331235400Z_20140401013900Z_R_O_20140528192238Z_0200",
+        "ASCA_SZF_1B_M02_20140331135100Z_20140331152959Z_R_O_20140528192046Z_0200",
+        "ASCA_SZF_1B_M02_20140331221200Z_20140331235359Z_R_O_20140528192243Z_0200",
+        "ASCA_SZF_1B_M02_20140331153000Z_20140331170859Z_R_O_20140528192106Z_0200",
+        "ASCA_SZF_1B_M02_20140331070600Z_20140331084759Z_R_O_20140528191822Z_0200"
+      ]
+    }
+  ]
+}

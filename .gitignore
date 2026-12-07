@@ -1,5 +1,6 @@
 # Speed test results (--json)
 *.json
+!config.json
 
 # Secrets
 .env

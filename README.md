@@ -1,12 +1,12 @@
 # HDA speed test, standalone
 
-`speed_test.py` runs the app's HDA speed test (the workflow page's **Speed test**) from any Linux VM. It is one file that uses only the Python standard library, so it needs Python 3.10 or later and nothing to install. Use it to measure HDA from outside the app, for example on a VM in another tenant or at a provider, and compare the results with the admin dashboard.
+`speed_test.py` measures how fast files download from HDA, the Harmonised Data Access service of the DestinE Data Lake (DEDL), at each of the Data Lake's sites. It is one file that uses only the Python standard library, so it needs Python 3.10 or later and nothing to install. Copy it to any Linux machine, for example VMs in different tenants or at different providers, and compare the results to find where a slow download comes from.
 
 ## What it measures
 
-For one item's file, it asks each Data Lake site's download host in turn (`https://hda-download.<site>.data.destination-earth.eu/data/<backend>/<collection>/<item>/<asset>`). It measures each download the same way the app does:
+For one item's file, it asks each Data Lake site's download host in turn (`https://hda-download.<site>.data.destination-earth.eu/data/<backend>/<collection>/<item>/<asset>`). It measures each download as follows:
 
-| | App and script |
+| | |
 |---|---|
 | Sites | central, lumi, leonardo, eumetsat, marenostrum |
 | Read limit | 256 MiB or 20 s after the first byte, then the connection is closed |
@@ -19,7 +19,7 @@ For one item's file, it asks each Data Lake site's download host in turn (`https
 | TCP | `TCP_INFO` sampled every 0.5 s: round trip, the largest receive window advertised, window scaling, segment size, out-of-order packets, plus retransmits, path MTU and the sender's window |
 | Limit hint | `window` when the bytes in flight (steady rate × round trip) filled 70 % of the window, else `sender` (the sender or the path set the pace) |
 
-The default item is the first one of the workflow "Export to S3": `EO.EUM.CM.METOP.ASCSZFR02`, backend `eumetsat`, `downloadLink`.
+Without a `config.json` or `--item`, it tests one built-in item from the Metop ASCAT collection: `EO.EUM.CM.METOP.ASCSZFR02`, backend `eumetsat`, asset `downloadLink`.
 
 The script also records:
 - the addresses the host resolves to, and the address it connected to;
@@ -32,28 +32,86 @@ It sends nothing to any other service. The token is never printed or written.
 
 ## Run it
 
-Copy the one file to the VM, then:
+Copy `speed_test.py` to the VM, and `config.json` too if you want to test its items. Then:
 
 ```bash
 export CLIENT_ID=... SECRET_KEY=...    # an HDA API client (Keycloak realm dedl), or
 export HDA_TOKEN=...                   # any DEDL access token (used as is, not renewed)
 
-python3 speed_test.py                                     # default item, all five sites
+python3 speed_test.py                                     # the items in config.json, one after the other
 python3 speed_test.py --site eumetsat --site central      # some sites
-python3 speed_test.py --rounds 3 --pause 30 --json out.json   # site order rotated each round
+python3 speed_test.py --rounds 3 --pause 30               # site order rotated each round
+python3 speed_test.py --config other.json --output-dir results
 python3 speed_test.py --backend wekeo_main --collection EO.CLMS.DAT.GLO.DMP300_V1 \
-  --item c_gls_DMP300-RT0_202602280000_GLOBE_OLCI_V1.1.1_cog
+  --item c_gls_DMP300-RT0_202602280000_GLOBE_OLCI_V1.1.1_cog     # one item, instead of the config's
+python3 speed_test.py --item A --item B --item C --item D --item E  # a different item at each site
 python3 speed_test.py --url 'https://hda-download.lumi.data.destination-earth.eu/data/...'
 ```
 
-The script also reads a `.env` file (`CLIENT_ID=...`, `SECRET_KEY=...` or `HDA_TOKEN=...`) from the working directory or next to the script, or the file given with `--env-file`. Variables already set in the shell take precedence. Progress goes to stderr and a table to stdout. Every run also writes the machine context and every field to `YYYYMMDD_HHMMSS_<collection>.json` (UTC start time) in the working directory; `--json FILE` picks another name and `--no-json` writes none. JSON files are gitignored.
+The script also reads a `.env` file (`CLIENT_ID=...`, `SECRET_KEY=...` or `HDA_TOKEN=...`) from the working directory or next to the script, or the file given with `--env-file`. Variables already set in the shell take precedence. Progress goes to stderr and a table per item to stdout.
+
+### What to test: config.json
+
+`config.json` lists the items to test and the run settings. The script looks for it in the working directory, then next to the script, or uses the file given with `--config`. Without one, it tests the built-in default item with the built-in settings.
+
+```json
+{
+  "sites": ["central", "lumi", "leonardo", "eumetsat", "marenostrum"],
+  "rounds": 1,
+  "pause": 0,
+  "max_bytes": 268435456,
+  "max_seconds": 20,
+  "first_byte_seconds": 60,
+  "output_dir": ".",
+  "seed": null,
+  "items": [
+    {"backend": "eumetsat", "collection": "EO.EUM.CM.METOP.ASCSZFR02",
+     "item": ["ASCA_SZF_1B_M02_20070101010300Z_20070101024759Z_R_O_20140127103401Z_0200",
+              "ASCA_SZF_1B_M02_20070101024800Z_20070101042959Z_R_O_20140127103911Z_0200",
+              "ASCA_SZF_1B_M02_20070101043000Z_20070101061159Z_R_O_20140127104001Z_0200",
+              "ASCA_SZF_1B_M02_20070101061200Z_20070101075359Z_R_O_20140127104000Z_0200",
+              "ASCA_SZF_1B_M02_20070101075400Z_20070101093559Z_R_O_20140127104000Z_0200"]},
+    {"backend": "wekeo_main", "collection": "EO.CLMS.DAT.GLO.DMP300_V1",
+     "item": "c_gls_DMP300-RT0_202602280000_GLOBE_OLCI_V1.1.1_cog"}
+  ]
+}
+```
+
+- **Items** are tested one after the other: every round at every site for the first item, then the next. Each item needs `backend`, `collection` and `item`. `key` is optional (default `downloadLink`). An item can instead be `{"url": "https://..."}` to test one full download URL.
+- **One id or several:** `item` takes one item id or a list of ids from the same collection.
+  - With one id, every site and every round downloads that same file.
+  - With a list, every download gets a different id, drawn at random, and no id is used twice in a run. HDA or its provider therefore can't serve a file it has just fetched for another site.
+  - A list needs at least sites × rounds ids, for example 5 for all five sites and one round, or 15 for three rounds. Extra ids are fine, and a random subset is used. Too few stops the script before any download and says how many are needed.
+  - To find ids, list a collection's items with the HDA STAC API, for example `https://hda.data.destination-earth.eu/stac/v2/collections/<collection>/items?limit=20` with the same bearer token.
+- **Seed:** `seed` (or `--seed`) fixes the random draw so a run can be repeated. Without one, a seed is picked at random. Either way, the seed used is recorded in the JSON, and each result row records its `item`.
+- **Settings** are all optional, and anything left out keeps its default. `pause` also applies between two items.
+- **Precedence:** command-line flags override the file, and the file overrides the built-in defaults. `--item` or `--url` replace the file's whole item list. Repeating `--item` gives one entry with a list of ids.
+- **Checks:** an unknown key, an unknown site or an incomplete item stops the script with a message, so a typo can't quietly test the wrong thing.
+
+### Results files
+
+Each item gets its own JSON file with the machine context and every field: `YYYYMMDD_HHMMSS_<collection>.json`, named after the item's UTC start time and written to `output_dir` (or `--output-dir`) as soon as that item is done. If the name is taken, `_2`, `_3` and so on are added. `--json FILE` picks the name, but only for a run with a single item. `--no-json` writes no files. Results files are gitignored, while `config.json` is committed.
 
 ## Read the results
 
-The JSON field names match the admin dashboard's CSV export: `status`, `bytes`, `seconds`, `mb_per_s`, `steady_mb_per_s`, `ttfb_ms`, `redirect_host`, `content_type`, `content_length`, `tcp_rtt_ms`, `tcp_window_bytes`, `tcp_window_scaling`, `tcp_mss`, `tcp_out_of_order` and `tcp_limit`. Put the two side by side for the same item and HDA site:
-- A VM that is much faster than the app's run site points at the run site.
-- Similar rates point at HDA or its upstream provider.
-- `tcp_limit = window` would mean the receiving side's buffers are the bottleneck. In every test so far it has been `sender`.
+Each result row in the JSON has these main fields:
+
+| Field | Meaning |
+|---|---|
+| `status` | `ok`, `failed` or `timeout`, with `error` explaining a failure |
+| `site`, `item`, `round` | where, what and when in the run |
+| `bytes`, `seconds`, `mb_per_s` | what was read after the first byte, and the average rate |
+| `steady_mb_per_s` | the rate after the 1 s warm-up; empty for a `small` file or a read too short |
+| `ttfb_ms` | time to the response headers, redirects included |
+| `redirect_host`, `content_type`, `content_length` | how the file was delivered |
+| `tcp_rtt_ms`, `tcp_window_bytes`, `tcp_window_scaling`, `tcp_mss`, `tcp_out_of_order`, `tcp_retransmits` | the connection as the kernel saw it |
+| `tcp_limit` | `window` or `sender`, see below |
+
+Run the same items from two or more machines and compare them site by site:
+- **One machine much slower than the others** for the same site points at that machine or its network.
+- **All machines similarly slow** for a site points at that HDA site or its upstream data provider.
+- **A long `ttfb_ms`** with a good steady rate means the wait was before the data started: HDA preparing or fetching the file, not the transfer itself.
+- **`tcp_limit = window`** means the receiving machine's TCP buffers capped the rate, so raising `net.ipv4.tcp_rmem` and `net.core.rmem_max` may help. **`sender`** means the server or the network path set the pace.
 
 ## Code walkthrough
 
@@ -61,30 +119,42 @@ The JSON field names match the admin dashboard's CSV export: `status`, `bytes`, 
 
 ### 1. Constants
 
-The top of the file holds every setting. Most of them copy the app's speed test, so change them only together with the app:
+The top of the file holds every setting. Changing the measurement limits makes results incomparable with earlier runs, so keep them fixed while comparing:
 
 - `SITES` and `DOWNLOAD_HOST` set the five Data Lake sites and their download URL pattern.
-- `DEFAULT_COLLECTION`, `DEFAULT_BACKEND`, `DEFAULT_ITEM` and `DEFAULT_KEY` set the file downloaded when no `--item` or `--url` is given.
+- `DEFAULT_COLLECTION`, `DEFAULT_BACKEND`, `DEFAULT_ITEM` and `DEFAULT_KEY` set the item tested when neither `config.json` nor `--item` or `--url` names one.
+- `DEFAULTS` holds the built-in run settings (sites, rounds, pause, limits, output folder) that `config.json` and the flags can override.
 - `MAX_BYTES`, `MAX_SECONDS`, `FIRST_BYTE_SECONDS`, `WARM_UP_SECONDS`, `MIN_STEADY_SECONDS` and `MEASURED_FILE_BYTES` set the measurement limits from the table above.
 - `REQUEST_GAP_SECONDS` keeps the script within HDA's limit of 4 requests per second.
 - `WINDOW_FILLED` is the 70 % threshold for `tcp_limit`.
 - `TRACE_HEADERS` lists the response headers worth keeping for a support team. Cookies are never kept.
 - `_U32_FIELDS` and the `_*_OFFSET` values describe the Linux `struct tcp_info` layout that `TCP_INFO` returns.
 
-### 2. Arguments and credentials
+### 2. Settings, items and credentials
 
-`main()` parses the arguments, then `load_dotenv()` reads `.env` without overriding variables already set in the shell. `Token` then picks the credentials:
+`main()` parses the arguments, then `resolve()` works out what to run:
+
+- `load_config()` finds and reads `config.json`, or the `--config` file. `check_settings()` and `check_item()` stop the script on any unknown key, bad value or incomplete item.
+- The settings are merged in order: `DEFAULTS`, then the config file, then any flag that was given. Flags that set run settings default to `None`, so an omitted flag doesn't override the file.
+- The items come from `--item` or `--url` when given, else from the config, else the built-in default item. `check_item()` turns `item` into a list of distinct ids.
+- `check_counts()` checks that each entry has either one id or at least sites × rounds ids. A seed is picked when none was given, and `main()` builds one `random.Random(seed)` for the whole run.
+
+`load_dotenv()` then reads `.env` without overriding variables already set in the shell, and `Token` picks the credentials:
 
 - With `HDA_TOKEN`, it uses that token as is and never renews it.
 - With `CLIENT_ID` and `SECRET_KEY`, it fetches a token from the DEDL Keycloak (`TOKEN_URL`, client-credentials grant) on first use. It fetches a new one when HDA answers 401.
 
-### 3. URLs
+### 3. One item at a time: `run_item()`
 
-`site_urls()` turns the arguments into a list of `(label, url)` pairs. For each item and each site it builds `https://hda-download.<site>.data.destination-earth.eu/data/<backend>/<collection>/<item>/<key>`. With `--url`, it uses the given URLs instead, labelled by host. `default_json_name()` chooses the output file name. `context()` records the machine once: host, kernel, Python, CPUs, memory and the TCP `sysctl` settings.
+`main()` hands each item in turn to `run_item()`, pausing between items if `pause` is set. For its item, `run_item()` does the following:
+
+1. `assign_items()` gives each `(round, site)` its item id. With one id, every download uses it. With a list, `rng.sample()` draws a different id for each download, so none repeats. For each download, `download_url()` then builds `https://hda-download.<site>.data.destination-earth.eu/data/<backend>/<collection>/<item>/<key>`. A `url` item gives a single download, labelled by host.
+2. `default_json_name()` names the output file from the start time and the collection. For a `url` item, it reads the collection from the URL's path.
+3. `context()` records the machine: host, kernel, Python, CPUs, memory and the TCP `sysctl` settings. The report's `settings` also records the entry with all its ids, the config file used and the seed.
 
 ### 4. Rounds
 
-For each round, `main()` rotates the site order by one, so no site is always measured first. This spreads out effects such as a cold cache or a busy network over the run. `--pause` waits between downloads. Each download goes through `measure()`, and its result row is added to the report.
+For each round, `run_item()` rotates the site order by one, so no site is always measured first. This spreads out effects such as a cold cache or a busy network over the run. `pause` waits between downloads. Each download goes through `measure()` with its assigned id. Its result row, including that `item`, is added to the entry's report. When the rounds are done, the item's table is printed and its JSON file is written. A later failure or Ctrl-C therefore never loses an earlier item's results.
 
 ### 5. Opening the download: `open_download()`
 
@@ -108,11 +178,11 @@ Once a final response arrives, it records the resolved addresses, the connected 
 
 While `measure()` reads, `TcpWatch.sample()` calls `getsockopt(TCP_INFO)` at most every 0.5 s, plus once at the end. `parse_tcp_info()` decodes the bytes. Newer fields (`min_rtt`, `rcv_ooopack`, `snd_wnd`, `rcv_wnd`) are read only when the kernel returned enough bytes. Where `TCP_INFO` doesn't exist, the TCP fields are left out and the run continues without them.
 
-`summary()` gives the dashboard's fields: `tcp_rtt_ms` (minimum round trip), `tcp_window_bytes` (the largest receive window advertised), window scaling, segment size and out-of-order packets. It also adds retransmits, path MTU and the sender's window. Back in `measure()`, the bytes in flight are the steady rate × round trip. When they reach 70 % of the window, `tcp_limit` is `window`, meaning the receiving side limited the rate. Otherwise it is `sender`, meaning the server or the network path set the pace.
+`summary()` gives the main TCP fields: `tcp_rtt_ms` (minimum round trip), `tcp_window_bytes` (the largest receive window advertised), window scaling, segment size and out-of-order packets. It also adds retransmits, path MTU and the sender's window. Back in `measure()`, the bytes in flight are the steady rate × round trip. When they reach 70 % of the window, `tcp_limit` is `window`, meaning the receiving side limited the rate. Otherwise it is `sender`, meaning the server or the network path set the pace.
 
 ### 8. Output and secrets
 
-`table()` prints a fixed-width summary to stdout, while `log()` writes progress to stderr. The full report (`context`, `settings` and every result) goes to the JSON file. The token is never printed or written. `mask()` replaces bearer tokens and JWTs, and strips URL query strings, in any error text before it is stored.
+`table()` prints a fixed-width summary per item to stdout, while `log()` writes progress to stderr. The full report for each item (`context`, `settings` and every result) goes to that item's JSON file. The token is never printed or written. `mask()` replaces bearer tokens and JWTs, and strips URL query strings, in any error text before it is stored.
 
 ## Without Python: curl
 
