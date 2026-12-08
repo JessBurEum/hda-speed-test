@@ -145,7 +145,7 @@ def mask(text: str) -> str:
 
 
 def parse_tcp_info(raw: bytes) -> dict[str, int]:
-    """The `TCP_INFO` fields used here, from an answer of any kernel's length (as tcp_stats.py)."""
+    """The `TCP_INFO` fields used here, from an answer of any kernel's length."""
     options, scales = raw[5], raw[6]
     info = dict(zip(_U32_FIELDS, struct.unpack_from("24I", raw, 8), strict=True))
     info["wscale_ok"] = int(bool(options & _OPT_WSCALE))
@@ -162,7 +162,7 @@ def parse_tcp_info(raw: bytes) -> dict[str, int]:
 
 
 class TcpWatch:
-    """Samples a connection's `TCP_INFO` while it is read (as tcp_stats.py `TcpWatch`); sees
+    """Samples a connection's `TCP_INFO` while it is read; sees
     nothing, never an error, where there is no `TCP_INFO`."""
 
     def __init__(self, sock: socket.socket | None):

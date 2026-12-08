@@ -54,28 +54,29 @@ The script also reads a `.env` file (`CLIENT_ID=...`, `SECRET_KEY=...` or `HDA_T
 
 `config.json` lists the items to test and the run settings. The script looks for it in the working directory, then next to the script, or uses the file given with `--config`. Without one, it tests the built-in default item with the built-in settings.
 
+The `config.json` in this repository tests five Metop ASCAT files, one per site, with 30 s between downloads:
+
 ```json
 {
   "sites": ["central", "lumi", "leonardo", "eumetsat", "marenostrum"],
   "rounds": 1,
-  "pause": 0,
+  "pause": 30,
   "max_bytes": 268435456,
   "max_seconds": 20,
   "first_byte_seconds": 60,
   "output_dir": ".",
-  "seed": null,
   "items": [
     {"backend": "eumetsat", "collection": "EO.EUM.CM.METOP.ASCSZFR02",
-     "item": ["ASCA_SZF_1B_M02_20070101010300Z_20070101024759Z_R_O_20140127103401Z_0200",
-              "ASCA_SZF_1B_M02_20070101024800Z_20070101042959Z_R_O_20140127103911Z_0200",
-              "ASCA_SZF_1B_M02_20070101043000Z_20070101061159Z_R_O_20140127104001Z_0200",
-              "ASCA_SZF_1B_M02_20070101061200Z_20070101075359Z_R_O_20140127104000Z_0200",
-              "ASCA_SZF_1B_M02_20070101075400Z_20070101093559Z_R_O_20140127104000Z_0200"]},
-    {"backend": "wekeo_main", "collection": "EO.CLMS.DAT.GLO.DMP300_V1",
-     "item": "c_gls_DMP300-RT0_202602280000_GLOBE_OLCI_V1.1.1_cog"}
+     "item": ["ASCA_SZF_1B_M02_20140331235400Z_20140401013900Z_R_O_20140528192238Z_0200",
+              "ASCA_SZF_1B_M02_20140331135100Z_20140331152959Z_R_O_20140528192046Z_0200",
+              "ASCA_SZF_1B_M02_20140331221200Z_20140331235359Z_R_O_20140528192243Z_0200",
+              "ASCA_SZF_1B_M02_20140331153000Z_20140331170859Z_R_O_20140528192106Z_0200",
+              "ASCA_SZF_1B_M02_20140331070600Z_20140331084759Z_R_O_20140528191822Z_0200"]}
   ]
 }
 ```
+
+To add an item that uses the same file at every site, give a single id, for example `{"backend": "wekeo_main", "collection": "EO.CLMS.DAT.GLO.DMP300_V1", "item": "c_gls_DMP300-RT0_202602280000_GLOBE_OLCI_V1.1.1_cog"}`.
 
 - **Items** are tested one after the other: every round at every site for the first item, then the next. Each item needs `backend`, `collection` and `item`. `key` is optional (default `downloadLink`). An item can instead be `{"url": "https://..."}` to test one full download URL.
 - **One id or several:** `item` takes one item id or a list of ids from the same collection.
@@ -90,7 +91,7 @@ The script also reads a `.env` file (`CLIENT_ID=...`, `SECRET_KEY=...` or `HDA_T
 
 ### Results files
 
-Each item gets its own JSON file with the machine context and every field: `YYYYMMDD_HHMMSS_<collection>.json`, named after the item's UTC start time and written to `output_dir` (or `--output-dir`) as soon as that item is done. If the name is taken, `_2`, `_3` and so on are added. `--json FILE` picks the name, but only for a run with a single item. `--no-json` writes no files. Results files are gitignored, while `config.json` is committed.
+Each item gets its own JSON file with the machine context and every field: `YYYYMMDD_HHMMSS_<collection>.json`, named after the item's UTC start time and written to `output_dir` (or `--output-dir`) as soon as that item is done. If the name is taken, `_2`, `_3` and so on are added. `--json FILE` picks the name, but only for a run with a single item. `--no-json` writes no files.
 
 ## Read the results
 
