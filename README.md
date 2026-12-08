@@ -1,5 +1,7 @@
 # HDA speed test, standalone
 
+> **Note:** This project is for debugging and troubleshooting purposes only. It helps support teams find where slow HDA downloads come from. It is not a benchmark or an official measure of HDA performance.
+
 `speed_test.py` measures how fast files download from HDA, the Harmonised Data Access service of the DestinE Data Lake (DEDL), at each of the Data Lake's sites. It is one file that uses only the Python standard library, so it needs Python 3.10 or later and nothing to install. Copy it to any Linux machine, for example VMs in different tenants or at different providers, and compare the results to find where a slow download comes from.
 
 ## What it measures
